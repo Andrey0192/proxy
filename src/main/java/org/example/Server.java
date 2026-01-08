@@ -2,72 +2,75 @@ package org.example;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
-import java.nio.channels.SelectionKey;
-import java.nio.channels.Selector;
-import java.nio.channels.ServerSocketChannel;
-import java.nio.channels.SocketChannel;
+import java.nio.channels.*;
 import java.util.Iterator;
 import java.util.Set;
 
-
 public class Server {
-    private static Boolean isRunning = true;
-    private static final Integer port = 12345;
-    private static final String host = "127.0.0.1";
+    private final int port;
+
+    // fixed recursive resolver (Cloudflare). You can change to 8.8.8.8 if you want.
+    private static final InetSocketAddress DNS_RESOLVER = new InetSocketAddress("1.1.1.1", 53);
+
+    public Server(int port) {
+        this.port = port;
+    }
 
     public void start() throws IOException {
         Selector selector = Selector.open();
-        ServerSocketChannel serverSocketChannel = ServerSocketChannel.open();
-        serverSocketChannel.configureBlocking(false);
-        serverSocketChannel.bind(new InetSocketAddress(host, port));
-        serverSocketChannel.register(selector, SelectionKey.OP_ACCEPT);
-//        InetSocketAddress address = new InetSocketAddress(host, port);
 
+        // TCP acceptor
+        ServerSocketChannel server = ServerSocketChannel.open();
+        server.configureBlocking(false);
+        server.bind(new InetSocketAddress("0.0.0.0", port));
+        server.register(selector, SelectionKey.OP_ACCEPT);
 
+        // UDP DNS socket
+        DatagramChannel dnsCh = DatagramChannel.open();
+        dnsCh.configureBlocking(false);
+        dnsCh.bind(new InetSocketAddress(0));
+        DnsClient dns = new DnsClient(dnsCh, DNS_RESOLVER);
+        SelectionKey dnsKey = dnsCh.register(selector, SelectionKey.OP_READ);
+        dnsKey.attach(dns);
 
-        while(isRunning){
+        while (true) {
             selector.select();
-            Set<SelectionKey> selectedKeys = selector.selectedKeys();
-            Iterator<SelectionKey> iterator = selectedKeys.iterator();
-            while(iterator.hasNext()){
-                SelectionKey remoteKey = iterator.next();
+            Set<SelectionKey> keys = selector.selectedKeys();
+            Iterator<SelectionKey> it = keys.iterator();
 
-                if (!remoteKey.isValid()) {
-                    iterator.remove();
+            while (it.hasNext()) {
+                SelectionKey key = it.next();
+                it.remove();
+
+                if (!key.isValid()) continue;
+
+                // DNS events
+                if (key.channel() instanceof DatagramChannel) {
+                    DnsClient d = (DnsClient) key.attachment();
+                    if (key.isReadable()) d.onReadable();
                     continue;
                 }
-                if(remoteKey.isAcceptable()){
 
-                    register(selector,serverSocketChannel);
-                }
-                if(remoteKey.isReadable()){
-                    Session session = (Session) remoteKey.attachment();
-                    session.onRead();
-                }
-                if (remoteKey.isConnectable()){
-                    Session session = (Session) remoteKey.attachment();
-                    session.onConnectable(remoteKey);
-                }
+                // Accept new client
+                if (key.isAcceptable()) {
+                    SocketChannel client = server.accept();
+                    if (client == null) continue;
+                    client.configureBlocking(false);
 
-                if(remoteKey.isWritable()){
-                    Session session = (Session) remoteKey.attachment();
-
-                    session.onWrite();
+                    SelectionKey clientKey = client.register(selector, SelectionKey.OP_READ);
+                    Session session = new Session(clientKey, dns);
+                    clientKey.attach(session);
+                    continue;
                 }
 
-                iterator.remove();
+                // Client / Remote socket events
+                Session session = (Session) key.attachment();
+                if (session == null) continue;
+
+                if (key.isConnectable()) session.onConnectable(key);
+                if (key.isReadable())    session.onReadable(key);
+                if (key.isWritable())    session.onWritable(key);
             }
-
         }
     }
-    public void register(Selector selector, ServerSocketChannel serverSocketChannel) throws IOException {
-        SocketChannel channel =  serverSocketChannel.accept();
-        channel.configureBlocking(false);
-        SelectionKey clientKey = channel.register(selector, SelectionKey.OP_READ);
-        Session session = new Session(clientKey);
-        clientKey.attach(session);
-    }
-
-
 }
