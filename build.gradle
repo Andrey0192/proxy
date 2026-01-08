@@ -19,6 +19,8 @@ repositories {
 dependencies {
     implementation "com.google.guava:guava:33.2.1-jre"
     implementation "dnsjava:dnsjava:3.6.3"
+
+    runtimeOnly "org.slf4j:slf4j-simple:2.0.13"
 }
 
 application {

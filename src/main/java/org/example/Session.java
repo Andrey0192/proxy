@@ -4,14 +4,25 @@ import com.google.common.io.ByteArrayDataInput;
 import com.google.common.io.ByteStreams;
 
 import java.io.IOException;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
+import java.net.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 
 public class Session {
+    // SOCKS REP codes
+    private static final byte REP_SUCCESS = 0x00;
+    private static final byte REP_GENERAL_FAILURE = 0x01;
+    private static final byte REP_NETWORK_UNREACHABLE = 0x03;
+    private static final byte REP_HOST_UNREACHABLE = 0x04;
+    private static final byte REP_CONNECTION_REFUSED = 0x05;
+    private static final byte REP_TTL_EXPIRED = 0x06;
+    private static final byte REP_COMMAND_NOT_SUPPORTED = 0x07;
+    private static final byte REP_ADDR_TYPE_NOT_SUPPORTED = 0x08;
+
+    private static final int NOT_ENOUGH = -1;
+
     private final SelectionKey clientKey;
     private SelectionKey remoteKey;
 
@@ -22,24 +33,30 @@ public class Session {
 
     private InetSocketAddress targetAddr;
 
-    // pending for ATYP=0x03
+    // pending domain
     private String pendingHost;
     private int pendingPort;
+    private int cnameRedirects = 0;
+    private static final int MAX_CNAME_REDIRECTS = 3;
 
-    // control (SOCKS)
-    private final ByteBuffer ctIn = ByteBuffer.allocate(512);
+    // control
+    private final ByteBuffer ctIn = ByteBuffer.allocate(1024);
     private final ByteBuffer ctOut = ByteBuffer.allocate(64);
 
-    // relay buffers (fixed-size)
+    // relay buffers
     private final ByteBuffer c2r = ByteBuffer.allocate(64 * 1024);
     private final ByteBuffer r2c = ByteBuffer.allocate(64 * 1024);
 
-    private boolean clientEof = false;
-    private boolean remoteEof = false;
+    private boolean clientReadEof = false;
+    private boolean remoteReadEof = false;
+
+    private boolean clientOutShutdown = false;
+    private boolean remoteOutShutdown = false;
 
     private enum State { GREETING_READ, GREETING_WRITE, REQUEST_READ, DNS_WAIT, TARGET_CONNECT, REPLY_WRITE, RELAY, CLOSED }
     private State state = State.GREETING_READ;
 
+    // if client doesn't offer NO_AUTH -> reply 0xFF and close after write
     private boolean closeAfterCtrlWrite = false;
 
     public Session(SelectionKey clientKey, DnsClient dns) {
@@ -48,7 +65,7 @@ public class Session {
         this.client = (SocketChannel) clientKey.channel();
     }
 
-    // ---------- events ----------
+    // -------- events --------
 
     public void onReadable(SelectionKey k) throws IOException {
         if (state == State.CLOSED) return;
@@ -56,15 +73,16 @@ public class Session {
         if (state == State.RELAY) {
             if (k == clientKey) readFromClient();
             else if (k == remoteKey) readFromRemote();
+            tryShutdownHalfClose();
             tryCloseIfDone();
             return;
         }
 
-        // handshake/DNS reads only from clientKey
-        if (k != clientKey) return;
+        if (k != clientKey) return; // handshake/DNS reads only from client
 
         if (state == State.GREETING_READ) {
-            if (readGreeting() == -1) return;
+            if (readGreeting() == NOT_ENOUGH) return;
+
             prepareGreetingReply();
             state = State.GREETING_WRITE;
             disable(clientKey, SelectionKey.OP_READ);
@@ -74,8 +92,9 @@ public class Session {
 
         if (state == State.REQUEST_READ) {
             int res = readRequestIPv4OrDomain();
-            if (res == -1) return;
-            if (state == State.DNS_WAIT) return; // waiting DNS
+            if (res == NOT_ENOUGH) return;
+            if (state == State.DNS_WAIT) return;
+
             startConnect();
         }
     }
@@ -86,6 +105,7 @@ public class Session {
         if (state == State.RELAY) {
             if (k == clientKey) writeToClient();
             else if (k == remoteKey) writeToRemote();
+            tryShutdownHalfClose();
             tryCloseIfDone();
             return;
         }
@@ -93,7 +113,13 @@ public class Session {
         if (k != clientKey) return;
 
         if (state == State.GREETING_WRITE || state == State.REPLY_WRITE) {
-            client.write(ctOut);
+            try {
+                client.write(ctOut);
+            } catch (IOException e) {
+                close();
+                return;
+            }
+
             if (ctOut.hasRemaining()) {
                 enable(clientKey, SelectionKey.OP_WRITE);
                 return;
@@ -101,7 +127,10 @@ public class Session {
 
             disable(clientKey, SelectionKey.OP_WRITE);
 
-            if (closeAfterCtrlWrite) { close(); return; }
+            if (closeAfterCtrlWrite) {
+                close();
+                return;
+            }
 
             if (state == State.GREETING_WRITE) {
                 state = State.REQUEST_READ;
@@ -109,10 +138,13 @@ public class Session {
                 return;
             }
 
-            // reply done -> relay
+            // reply done -> RELAY
             state = State.RELAY;
+
+            // включаем чтение клиента всегда
             enable(clientKey, SelectionKey.OP_READ);
 
+            // remoteKey: либо уже есть (OP_CONNECT), либо нужно зарегистрировать
             if (remoteKey == null) {
                 remoteKey = remote.register(clientKey.selector(), SelectionKey.OP_READ);
                 remoteKey.attach(this);
@@ -129,11 +161,11 @@ public class Session {
         try {
             ((SocketChannel) k.channel()).finishConnect();
         } catch (IOException e) {
-            prepareReplyFail();
+            disable(k, SelectionKey.OP_CONNECT);
+            prepareReplyFail(mapConnectExceptionToRep(e));
             state = State.REPLY_WRITE;
             disable(clientKey, SelectionKey.OP_READ);
             enable(clientKey, SelectionKey.OP_WRITE);
-            disable(k, SelectionKey.OP_CONNECT);
             closeAfterCtrlWrite = true;
             return;
         }
@@ -146,32 +178,60 @@ public class Session {
         enable(clientKey, SelectionKey.OP_WRITE);
     }
 
-    // ---------- DNS callbacks (called from DnsClient) ----------
+    // -------- DNS callbacks (called by DnsClient) --------
 
     public void onDnsResolved(InetAddress ip) throws IOException {
         if (state != State.DNS_WAIT) return;
         targetAddr = new InetSocketAddress(ip, pendingPort);
         pendingHost = null;
+        cnameRedirects = 0;
         startConnect();
+    }
+
+    public void onDnsCname(String newHost) throws IOException {
+        if (state != State.DNS_WAIT) return;
+        if (cnameRedirects >= MAX_CNAME_REDIRECTS) {
+            onDnsFailed();
+            return;
+        }
+        cnameRedirects++;
+        pendingHost = newHost;
+        dns.queryA(pendingHost, this);
     }
 
     public void onDnsFailed() throws IOException {
         if (state != State.DNS_WAIT) return;
-        prepareReplyFail();
+        prepareReplyFail(REP_HOST_UNREACHABLE);
         state = State.REPLY_WRITE;
         disable(clientKey, SelectionKey.OP_READ);
         enable(clientKey, SelectionKey.OP_WRITE);
         closeAfterCtrlWrite = true;
     }
 
-    // ---------- SOCKS parsing ----------
+    public void onDnsTimeout() throws IOException {
+        // таймаут может прийти когда сессия уже не ждёт DNS
+        if (state != State.DNS_WAIT) return;
+        prepareReplyFail(REP_HOST_UNREACHABLE);
+        state = State.REPLY_WRITE;
+        disable(clientKey, SelectionKey.OP_READ);
+        enable(clientKey, SelectionKey.OP_WRITE);
+        closeAfterCtrlWrite = true;
+    }
+
+    // -------- SOCKS parsing --------
 
     private int readGreeting() throws IOException {
-        int r = client.read(ctIn);
-        if (r == -1) { close(); return -1; }
+        int r;
+        try {
+            r = client.read(ctIn);
+        } catch (IOException e) {
+            close();
+            return NOT_ENOUGH;
+        }
+        if (r == -1) { close(); return NOT_ENOUGH; }
 
         ctIn.flip();
-        if (ctIn.remaining() < 2) { ctIn.compact(); return -1; }
+        if (ctIn.remaining() < 2) { ctIn.compact(); return NOT_ENOUGH; }
 
         ctIn.mark();
         int ver = ctIn.get() & 0xFF;
@@ -180,7 +240,7 @@ public class Session {
         if (ctIn.remaining() < nMethods) {
             ctIn.reset();
             ctIn.compact();
-            return -1;
+            return NOT_ENOUGH;
         }
 
         boolean hasNoAuth = false;
@@ -190,7 +250,7 @@ public class Session {
         }
         ctIn.compact();
 
-        if (ver != 0x05) { close(); return -1; }
+        if (ver != 0x05) { close(); return NOT_ENOUGH; }
 
         closeAfterCtrlWrite = !hasNoAuth;
         return 0;
@@ -203,19 +263,26 @@ public class Session {
         ctOut.flip();
     }
 
+    // returns: -1 not enough, 0 ok
     private int readRequestIPv4OrDomain() throws IOException {
-        int r = client.read(ctIn);
-        if (r == -1) { close(); return -1; }
+        int r;
+        try {
+            r = client.read(ctIn);
+        } catch (IOException e) {
+            close();
+            return NOT_ENOUGH;
+        }
+        if (r == -1) { close(); return NOT_ENOUGH; }
 
         ctIn.flip();
-        if (ctIn.remaining() < 4) { ctIn.compact(); return -1; }
+        if (ctIn.remaining() < 4) { ctIn.compact(); return NOT_ENOUGH; }
 
         int basePos = ctIn.position();
         int atyp = ctIn.get(basePos + 3) & 0xFF;
 
         if (atyp == 0x01) {
             int need = 10;
-            if (ctIn.remaining() < need) { ctIn.compact(); return -1; }
+            if (ctIn.remaining() < need) { ctIn.compact(); return NOT_ENOUGH; }
 
             byte[] frame = new byte[need];
             ctIn.get(frame);
@@ -227,12 +294,16 @@ public class Session {
             int rsv = in.readUnsignedByte();
             int atyp2 = in.readUnsignedByte();
 
-            if (ver != 0x05 || rsv != 0x00 || cmd != 0x01 || atyp2 != 0x01) {
-                prepareReplyFail();
-                state = State.REPLY_WRITE;
-                disable(clientKey, SelectionKey.OP_READ);
-                enable(clientKey, SelectionKey.OP_WRITE);
-                closeAfterCtrlWrite = true;
+            if (ver != 0x05 || rsv != 0x00) {
+                failAndClose(REP_GENERAL_FAILURE);
+                return 0;
+            }
+            if (cmd != 0x01) { // only CONNECT
+                failAndClose(REP_COMMAND_NOT_SUPPORTED);
+                return 0;
+            }
+            if (atyp2 != 0x01) {
+                failAndClose(REP_ADDR_TYPE_NOT_SUPPORTED);
                 return 0;
             }
 
@@ -251,11 +322,11 @@ public class Session {
         }
 
         if (atyp == 0x03) {
-            if (ctIn.remaining() < 5) { ctIn.compact(); return -1; }
+            if (ctIn.remaining() < 5) { ctIn.compact(); return NOT_ENOUGH; }
 
             int len = ctIn.get(basePos + 4) & 0xFF;
             int need = 4 + 1 + len + 2;
-            if (ctIn.remaining() < need) { ctIn.compact(); return -1; }
+            if (ctIn.remaining() < need) { ctIn.compact(); return NOT_ENOUGH; }
 
             byte[] frame = new byte[need];
             ctIn.get(frame);
@@ -268,12 +339,16 @@ public class Session {
             int atyp2 = in.readUnsignedByte();
             int dlen = in.readUnsignedByte();
 
-            if (ver != 0x05 || rsv != 0x00 || cmd != 0x01 || atyp2 != 0x03 || dlen != len) {
-                prepareReplyFail();
-                state = State.REPLY_WRITE;
-                disable(clientKey, SelectionKey.OP_READ);
-                enable(clientKey, SelectionKey.OP_WRITE);
-                closeAfterCtrlWrite = true;
+            if (ver != 0x05 || rsv != 0x00) {
+                failAndClose(REP_GENERAL_FAILURE);
+                return 0;
+            }
+            if (cmd != 0x01) {
+                failAndClose(REP_COMMAND_NOT_SUPPORTED);
+                return 0;
+            }
+            if (atyp2 != 0x03 || dlen != len) {
+                failAndClose(REP_ADDR_TYPE_NOT_SUPPORTED);
                 return 0;
             }
 
@@ -283,21 +358,28 @@ public class Session {
 
             pendingHost = new String(dom, StandardCharsets.US_ASCII);
             pendingPort = port;
+            cnameRedirects = 0;
 
             state = State.DNS_WAIT;
+
+            // не слушаем клиента пока DNS не ответит (без busy loop)
             disable(clientKey, SelectionKey.OP_READ);
             disable(clientKey, SelectionKey.OP_WRITE);
 
-            dns.queryA(pendingHost, this);
+            try {
+                dns.queryA(pendingHost, this);
+            } catch (IOException e) {
+                // DNS send failed
+                prepareReplyFail(REP_HOST_UNREACHABLE);
+                state = State.REPLY_WRITE;
+                enable(clientKey, SelectionKey.OP_WRITE);
+                closeAfterCtrlWrite = true;
+            }
             return 0;
         }
 
         ctIn.compact();
-        prepareReplyFail();
-        state = State.REPLY_WRITE;
-        disable(clientKey, SelectionKey.OP_READ);
-        enable(clientKey, SelectionKey.OP_WRITE);
-        closeAfterCtrlWrite = true;
+        failAndClose(REP_ADDR_TYPE_NOT_SUPPORTED);
         return 0;
     }
 
@@ -308,8 +390,8 @@ public class Session {
         boolean connected;
         try {
             connected = remote.connect(targetAddr);
-        } catch (Exception e) {
-            prepareReplyFail();
+        } catch (IOException e) {
+            prepareReplyFail(mapConnectExceptionToRep(e));
             state = State.REPLY_WRITE;
             disable(clientKey, SelectionKey.OP_READ);
             enable(clientKey, SelectionKey.OP_WRITE);
@@ -329,22 +411,47 @@ public class Session {
         }
     }
 
+    private void failAndClose(byte rep) {
+        prepareReplyFail(rep);
+        state = State.REPLY_WRITE;
+        disable(clientKey, SelectionKey.OP_READ);
+        enable(clientKey, SelectionKey.OP_WRITE);
+        closeAfterCtrlWrite = true;
+    }
+
     private void prepareReplySuccess() {
+        // BND.ADDR/BND.PORT: лучше вернуть локальный адрес сокета remote, если есть
+        InetSocketAddress bnd = null;
+        try {
+            if (remote != null && remote.isConnected()) {
+                SocketAddress sa = remote.getLocalAddress();
+                if (sa instanceof InetSocketAddress isa) bnd = isa;
+            }
+        } catch (IOException ignored) {}
+
         ctOut.clear();
-        ctOut.put((byte) 0x05);
-        ctOut.put((byte) 0x00);
-        ctOut.put((byte) 0x00);
-        ctOut.put((byte) 0x01);
-        ctOut.putInt(0);
-        ctOut.putShort((short) 0);
+        ctOut.put((byte) 0x05);        // VER
+        ctOut.put(REP_SUCCESS);        // REP
+        ctOut.put((byte) 0x00);        // RSV
+        ctOut.put((byte) 0x01);        // ATYP ipv4
+
+        if (bnd != null && bnd.getAddress() != null) {
+            byte[] a = bnd.getAddress().getAddress();
+            ctOut.put(a, 0, 4);
+            ctOut.putShort((short) (bnd.getPort() & 0xFFFF));
+        } else {
+            ctOut.putInt(0);
+            ctOut.putShort((short) 0);
+        }
+
         ctOut.flip();
         closeAfterCtrlWrite = false;
     }
 
-    private void prepareReplyFail() {
+    private void prepareReplyFail(byte rep) {
         ctOut.clear();
         ctOut.put((byte) 0x05);
-        ctOut.put((byte) 0x01);
+        ctOut.put(rep);
         ctOut.put((byte) 0x00);
         ctOut.put((byte) 0x01);
         ctOut.putInt(0);
@@ -352,59 +459,136 @@ public class Session {
         ctOut.flip();
     }
 
-    // ---------- RELAY ----------
+    private static byte mapConnectExceptionToRep(IOException e) {
+        if (e instanceof ConnectException) return REP_CONNECTION_REFUSED;
+        if (e instanceof NoRouteToHostException) return REP_NETWORK_UNREACHABLE;
+        if (e instanceof SocketTimeoutException) return REP_TTL_EXPIRED;
+        // Windows reset/прочее
+        return REP_GENERAL_FAILURE;
+    }
+
+    // -------- RELAY (with half-close + IOE handling) --------
 
     private void readFromClient() throws IOException {
-        if (clientEof) return;
-        int n = client.read(c2r);
-        if (n == -1) {
-            clientEof = true;
+        if (clientReadEof) return;
+
+        try {
+            int n = client.read(c2r);
+            if (n == -1) {
+                clientReadEof = true;
+                disable(clientKey, SelectionKey.OP_READ);
+                return;
+            }
+            if (n > 0) enable(remoteKey, SelectionKey.OP_WRITE);
+            if (!c2r.hasRemaining()) disable(clientKey, SelectionKey.OP_READ);
+        } catch (IOException e) {
+            // client reset
+            clientReadEof = true;
             disable(clientKey, SelectionKey.OP_READ);
-            return;
         }
-        if (n > 0) enable(remoteKey, SelectionKey.OP_WRITE);
-        if (!c2r.hasRemaining()) disable(clientKey, SelectionKey.OP_READ);
     }
 
     private void writeToRemote() throws IOException {
-        c2r.flip();
-        remote.write(c2r);
-        c2r.compact();
+        if (remote == null) return;
 
-        if (c2r.position() == 0) disable(remoteKey, SelectionKey.OP_WRITE);
-        if (c2r.hasRemaining() && !clientEof) enable(clientKey, SelectionKey.OP_READ);
+        try {
+            c2r.flip();
+            int wrote = remote.write(c2r);
+            c2r.compact();
+
+            if (c2r.position() == 0) disable(remoteKey, SelectionKey.OP_WRITE);
+            if (c2r.hasRemaining() && !clientReadEof) enable(clientKey, SelectionKey.OP_READ);
+
+            // если клиент уже закрыл чтение (EOF) и буфер пуст — можно shutdownOutput на remote
+            if (clientReadEof && c2r.position() == 0) tryShutdownRemoteOutput();
+        } catch (IOException e) {
+            // remote broken
+            remoteReadEof = true;
+            disable(remoteKey, SelectionKey.OP_READ);
+            disable(remoteKey, SelectionKey.OP_WRITE);
+        }
     }
 
     private void readFromRemote() throws IOException {
-        if (remoteEof) return;
-        int n = remote.read(r2c);
-        if (n == -1) {
-            remoteEof = true;
+        if (remoteReadEof) return;
+
+        try {
+            int n = remote.read(r2c);
+            if (n == -1) {
+                remoteReadEof = true;
+                disable(remoteKey, SelectionKey.OP_READ);
+                return;
+            }
+            if (n > 0) enable(clientKey, SelectionKey.OP_WRITE);
+            if (!r2c.hasRemaining()) disable(remoteKey, SelectionKey.OP_READ);
+        } catch (IOException e) {
+            remoteReadEof = true;
             disable(remoteKey, SelectionKey.OP_READ);
-            return;
         }
-        if (n > 0) enable(clientKey, SelectionKey.OP_WRITE);
-        if (!r2c.hasRemaining()) disable(remoteKey, SelectionKey.OP_READ);
     }
 
     private void writeToClient() throws IOException {
-        r2c.flip();
-        client.write(r2c);
-        r2c.compact();
+        try {
+            r2c.flip();
+            client.write(r2c);
+            r2c.compact();
 
-        if (r2c.position() == 0) disable(clientKey, SelectionKey.OP_WRITE);
-        if (r2c.hasRemaining() && !remoteEof) enable(remoteKey, SelectionKey.OP_READ);
+            if (r2c.position() == 0) disable(clientKey, SelectionKey.OP_WRITE);
+            if (r2c.hasRemaining() && !remoteReadEof) enable(remoteKey, SelectionKey.OP_READ);
+
+            // если remote уже EOF и буфер пуст — shutdownOutput на клиент
+            if (remoteReadEof && r2c.position() == 0) tryShutdownClientOutput();
+        } catch (IOException e) {
+            clientReadEof = true;
+            disable(clientKey, SelectionKey.OP_READ);
+            disable(clientKey, SelectionKey.OP_WRITE);
+        }
+    }
+
+    private void tryShutdownHalfClose() {
+        // вызывается часто, но реальные shutdown делаем один раз
+        if (clientReadEof && c2r.position() == 0) tryShutdownRemoteOutput();
+        if (remoteReadEof && r2c.position() == 0) tryShutdownClientOutput();
+    }
+
+    private void tryShutdownRemoteOutput() {
+        if (remoteOutShutdown) return;
+        if (remote == null) return;
+        try {
+            remote.shutdownOutput();
+        } catch (IOException ignored) {}
+        remoteOutShutdown = true;
+    }
+
+    private void tryShutdownClientOutput() {
+        if (clientOutShutdown) return;
+        try {
+            client.shutdownOutput();
+        } catch (IOException ignored) {}
+        clientOutShutdown = true;
     }
 
     private void tryCloseIfDone() throws IOException {
         if (state != State.RELAY) return;
-        if (clientEof && remoteEof && c2r.position() == 0 && r2c.position() == 0) close();
+
+        boolean buffersEmpty = (c2r.position() == 0 && r2c.position() == 0);
+        boolean bothReadClosed = clientReadEof && remoteReadEof;
+
+        // Закрываем только когда:
+        // - обе стороны больше не дают входящие данные
+        // - и нечего дописывать
+        if (bothReadClosed && buffersEmpty) {
+            close();
+        }
     }
 
     private void close() throws IOException {
+        if (state == State.CLOSED) return;
         state = State.CLOSED;
+
         try { clientKey.cancel(); } catch (Exception ignored) {}
         try { if (remoteKey != null) remoteKey.cancel(); } catch (Exception ignored) {}
+
         try { if (client != null) client.close(); } catch (Exception ignored) {}
         try { if (remote != null) remote.close(); } catch (Exception ignored) {}
     }
