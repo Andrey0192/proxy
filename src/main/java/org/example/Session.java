@@ -11,7 +11,6 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 
 public class Session {
-    // SOCKS REP codes
     private static final byte REP_SUCCESS = 0x00;
     private static final byte REP_GENERAL_FAILURE = 0x01;
     private static final byte REP_NETWORK_UNREACHABLE = 0x03;
@@ -33,17 +32,14 @@ public class Session {
 
     private InetSocketAddress targetAddr;
 
-    // pending domain
     private String pendingHost;
     private int pendingPort;
     private int cnameRedirects = 0;
     private static final int MAX_CNAME_REDIRECTS = 3;
 
-    // control
     private final ByteBuffer ctIn = ByteBuffer.allocate(1024);
     private final ByteBuffer ctOut = ByteBuffer.allocate(64);
 
-    // relay buffers
     private final ByteBuffer c2r = ByteBuffer.allocate(64 * 1024);
     private final ByteBuffer r2c = ByteBuffer.allocate(64 * 1024);
 
@@ -56,7 +52,6 @@ public class Session {
     private enum State { GREETING_READ, GREETING_WRITE, REQUEST_READ, DNS_WAIT, TARGET_CONNECT, REPLY_WRITE, RELAY, CLOSED }
     private State state = State.GREETING_READ;
 
-    // if client doesn't offer NO_AUTH -> reply 0xFF and close after write
     private boolean closeAfterCtrlWrite = false;
 
     public Session(SelectionKey clientKey, DnsClient dns) {
@@ -65,7 +60,7 @@ public class Session {
         this.client = (SocketChannel) clientKey.channel();
     }
 
-    // -------- events --------
+    // -------события--------
 
     public void onReadable(SelectionKey k) throws IOException {
         if (state == State.CLOSED) return;
@@ -78,7 +73,7 @@ public class Session {
             return;
         }
 
-        if (k != clientKey) return; // handshake/DNS reads only from client
+        if (k != clientKey) return;
 
         if (state == State.GREETING_READ) {
             if (readGreeting() == NOT_ENOUGH) return;
@@ -141,10 +136,8 @@ public class Session {
             // reply done -> RELAY
             state = State.RELAY;
 
-            // включаем чтение клиента всегда
             enable(clientKey, SelectionKey.OP_READ);
 
-            // remoteKey: либо уже есть (OP_CONNECT), либо нужно зарегистрировать
             if (remoteKey == null) {
                 remoteKey = remote.register(clientKey.selector(), SelectionKey.OP_READ);
                 remoteKey.attach(this);
@@ -178,7 +171,6 @@ public class Session {
         enable(clientKey, SelectionKey.OP_WRITE);
     }
 
-    // -------- DNS callbacks (called by DnsClient) --------
 
     public void onDnsResolved(InetAddress ip) throws IOException {
         if (state != State.DNS_WAIT) return;
@@ -218,7 +210,7 @@ public class Session {
         closeAfterCtrlWrite = true;
     }
 
-    // -------- SOCKS parsing --------
+    // -------- SOCKS парсингг --------
 
     private int readGreeting() throws IOException {
         int r;
@@ -467,7 +459,6 @@ public class Session {
         return REP_GENERAL_FAILURE;
     }
 
-    // -------- RELAY (with half-close + IOE handling) --------
 
     private void readFromClient() throws IOException {
         if (clientReadEof) return;

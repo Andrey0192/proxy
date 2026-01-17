@@ -20,13 +20,11 @@ public class Server {
     public void start() throws IOException {
         Selector selector = Selector.open();
 
-        // TCP acceptor
         ServerSocketChannel server = ServerSocketChannel.open();
         server.configureBlocking(false);
         server.bind(new InetSocketAddress("0.0.0.0", port));
         server.register(selector, SelectionKey.OP_ACCEPT);
 
-        // UDP DNS socket
         DatagramChannel dnsCh = DatagramChannel.open();
         dnsCh.configureBlocking(false);
         dnsCh.bind(new InetSocketAddress(0));
@@ -38,7 +36,6 @@ public class Server {
         while (true) {
             selector.select();
 
-            // sweep DNS timeouts (без доп. тредов)
             dns.sweepTimeouts(System.currentTimeMillis());
 
             Set<SelectionKey> keys = selector.selectedKeys();
@@ -58,7 +55,6 @@ public class Server {
                         continue;
                     }
 
-                    // Accept new client
                     if (key.isAcceptable()) {
                         SocketChannel client = server.accept();
                         if (client == null) continue;
@@ -70,7 +66,6 @@ public class Server {
                         continue;
                     }
 
-                    // Client / Remote events
                     Session session = (Session) key.attachment();
                     if (session == null) continue;
 
@@ -79,7 +74,6 @@ public class Server {
                     if (key.isWritable())    session.onWritable(key);
 
                 } catch (CancelledKeyException ignored) {
-                    // ключ могли cancel/close внутри Session прямо во время обработки
                 }
             }
         }

@@ -68,7 +68,7 @@ public final class DnsClient {
 
         int txid = resp.getHeader().getID();
         Pending p = pending.remove(txid);
-        if (p == null) return; // не наш/уже таймаут
+        if (p == null) return; // уже таймаут
 
         // RCODE
         if (resp.getRcode() != Rcode.NOERROR) {
@@ -134,7 +134,7 @@ public final class DnsClient {
     private static String extractFirstCname(Message resp) {
         for (Record r : resp.getSectionArray(Section.ANSWER)) {
             if (r instanceof CNAMERecord c) {
-                return c.getTarget().toString(true); // без trailing dot
+                return c.getTarget().toString(true);
             }
         }
         return null;
